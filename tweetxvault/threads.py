@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -71,6 +72,10 @@ class _ThreadWrites:
         if self.since_optimize >= OPTIMIZE_EVERY:
             self.store.optimize()
             self.since_optimize = 0
+            # lancedb's sync query path builds reference cycles per query
+            # (BackgroundEventLoop.run), so cycle GC has to run or queries pile up
+            # in memory between automatic collections. See lancedb#5581 / #2512.
+            gc.collect()
 
 
 def normalize_thread_target(value: str) -> str:
