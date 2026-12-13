@@ -547,3 +547,194 @@ async def test_expand_threads_compacts_periodically(
     assert result.expanded == 3
     # Once after the 2nd thread is written, plus the job's own optimize at exit.
     assert len(calls) == 2
+
+
+def make_tombstone_detail_response(tweet_id: str, text: str | None = None) -> dict:
+    return {
+        "data": {
+            "threaded_conversation_with_injections_v2": {
+                "instructions": [
+                    {
+                        "type": "TimelineAddEntries",
+                        "entries": [
+                            {
+                                "entryId": f"tweet-{tweet_id}",
+                                "sortIndex": "200",
+                                "content": {
+                                    "entryType": "TimelineTimelineItem",
+                                    "itemContent": {
+                                        "itemType": "TimelineTweet",
+                                        "tweet_results": {
+                                            "result": {
+                                                "__typename": "TweetTombstone",
+                                                "tombstone": {
+                                                    "__typename": "TextTombstone",
+                                                    "text": {
+                                                        "text": text
+                                                        or "This post is from an account "
+                                                        "that no longer exists.",
+                                                    },
+                                                },
+                                            }
+                                        },
+                                    },
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+
+
+def make_absent_focal_response(other_id: str) -> dict:
+    return make_tweet_detail_response([make_tweet_result(other_id, f"other {other_id}")])
+
+
+def _focal_id_of(request: httpx.Request) -> str:
+    return json.loads(request.url.params["variables"])["focalTweetId"]
+
+
+@pytest.mark.asyncio
+async def test_tombstoned_focal_tweet_is_marked_and_skipped(paths, config, auth_bundle) -> None:
+    from tweetxvault.storage import open_archive_store
+
+    _seed_thread_archive(paths)
+    QueryIdStore(paths).save({"TweetDetail": "detail-qid"})
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        focal = _focal_id_of(request)
+        requests.append(focal)
+        return httpx.Response(
+            200,
+            json=make_tombstone_detail_response(focal),
+            request=request,
+        )
+
+    first = await expand_threads(
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    assert first.expanded == 0
+    assert first.failed == 2  # membership tweet 100 + linked 300 both tombstone
+    assert requests == ["100", "300"]
+
+    store = open_archive_store(paths, create=False)
+    assert store is not None
+    try:
+        markers = store.list_raw_capture_target_ids("ThreadExpandFailure")
+    finally:
+        store.close()
+    assert sorted(markers) == ["100", "300"]
+
+    second = await expand_threads(
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    assert second.failed == 0
+    assert second.processed == 0
+    assert second.skipped == 2
+    assert requests == ["100", "300"]
+
+
+@pytest.mark.asyncio
+async def test_absent_focal_response_is_not_tombstoned(paths, config, auth_bundle) -> None:
+    from tweetxvault.storage import open_archive_store
+
+    _seed_thread_archive(paths)
+    QueryIdStore(paths).save({"TweetDetail": "detail-qid"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=make_absent_focal_response("999"),
+            request=request,
+        )
+
+    result = await expand_threads(
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result.failed == 2  # membership tweet 100 + linked 300; both absent
+    assert result.expanded == 0
+
+    store = open_archive_store(paths, create=False)
+    assert store is not None
+    try:
+        markers = store.list_raw_capture_target_ids("ThreadExpandFailure")
+    finally:
+        store.close()
+    assert markers == []
+
+
+@pytest.mark.asyncio
+async def test_repeated_absent_responses_abort_pass(
+    paths, config, auth_bundle, monkeypatch
+) -> None:
+    import tweetxvault.threads as threads_mod
+
+    _seed_thread_archive(paths)
+    monkeypatch.setattr(threads_mod, "MAX_CONSECUTIVE_ABSENT", 2)
+    QueryIdStore(paths).save({"TweetDetail": "detail-qid"})
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        focal = _focal_id_of(request)
+        requests.append(focal)
+        return httpx.Response(
+            200,
+            json=make_absent_focal_response("999"),
+            request=request,
+        )
+
+    result = await expand_threads(
+        targets=["111", "222", "333"],
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result.failed == 2
+    assert requests == ["111", "222"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_refetches_tombstoned_target(paths, config, auth_bundle) -> None:
+    _seed_thread_archive(paths)
+    QueryIdStore(paths).save({"TweetDetail": "detail-qid"})
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        focal = _focal_id_of(request)
+        requests.append(focal)
+        return httpx.Response(
+            200,
+            json=make_tombstone_detail_response(focal),
+            request=request,
+        )
+
+    await expand_threads(
+        targets=["100"],
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    refreshed = await expand_threads(
+        targets=["100"],
+        refresh=True,
+        config=config,
+        paths=paths,
+        auth_bundle=auth_bundle,
+        transport=httpx.MockTransport(handler),
+    )
+    assert refreshed.failed == 1
+    assert requests == ["100", "100"]

@@ -236,3 +236,109 @@ def parse_tweet_detail_response(
         if tweet.tweet_id == focal_tweet_id:
             return tweet
     return None
+
+
+FOCAL_UNAVAILABLE_TYPENAMES = frozenset({"TweetTombstone", "TweetUnavailable"})
+
+
+@dataclass(slots=True)
+class FocalUnavailability:
+    """A definitive 'this tweet is gone' answer from X."""
+
+    typename: str
+    reason: str
+    detail: str
+    raw_result: dict[str, Any]
+
+
+@dataclass(slots=True)
+class FocalDetailAnalysis:
+    tweets: list[TimelineTweet]
+    focal: TimelineTweet | None
+    unavailable: FocalUnavailability | None
+
+    @property
+    def absent(self) -> bool:
+        return self.focal is None and self.unavailable is None
+
+
+def classify_unavailability(typename: str, raw_result: dict[str, Any]) -> tuple[str, str]:
+    """Map a tombstone result to a stable (reason, detail) pair."""
+    detail = ""
+    tombstone = raw_result.get("tombstone")
+    if isinstance(tombstone, dict):
+        text = tombstone.get("text")
+        if isinstance(text, dict):
+            detail = str(text.get("text") or "").strip()
+        elif isinstance(text, str):
+            detail = text.strip()
+    lowered = detail.lower()
+    if "no longer exists" in lowered:
+        reason = "account_missing"
+    elif "suspend" in lowered:
+        reason = "account_suspended"
+    elif "protected" in lowered:
+        reason = "protected_account"
+    elif "withheld" in lowered:
+        reason = "withheld"
+    elif "deleted" in lowered:
+        reason = "deleted_by_author"
+    else:
+        reason = "unavailable_unknown"
+    if not detail:
+        detail = f"{typename} without readable tombstone text"
+    return reason, detail
+
+
+def _raw_focal_results(data: dict[str, Any], focal_tweet_id: str) -> list[dict[str, Any]]:
+    """Collect un-parsed result payloads belonging to the focal entry."""
+    wanted = f"tweet-{focal_tweet_id}"
+    results: list[dict[str, Any]] = []
+
+    def collect(entry_id: object, item_content: object) -> None:
+        if entry_id != wanted:
+            return
+        if not isinstance(item_content, dict):
+            return
+        result = (item_content.get("tweet_results") or {}).get("result")
+        if isinstance(result, dict):
+            results.append(result)
+
+    for entry in _iter_entries(data):
+        content = entry.get("content", {})
+        if not isinstance(content, dict):
+            continue
+        collect(entry.get("entryId"), content.get("itemContent"))
+        for item in content.get("items", []) or []:
+            if not isinstance(item, dict):
+                continue
+            collect(item.get("entryId"), (item.get("item") or {}).get("itemContent"))
+    return results
+
+
+def analyze_tweet_detail_response(data: dict[str, Any], focal_tweet_id: str) -> FocalDetailAnalysis:
+    """Classify the focal tweet in a TweetDetail response.
+
+    - available: the focal tweet parsed like any other tweet
+    - unavailable: X returned an explicit tombstone/unavailable marker for the focal entry
+    - absent: no usable focal entry at all (ambiguous; never tombstone on this alone)
+    """
+    tweets = parse_tweet_detail_tweets(data)
+    focal = next((tweet for tweet in tweets if tweet.tweet_id == focal_tweet_id), None)
+    if focal is not None:
+        return FocalDetailAnalysis(tweets=tweets, focal=focal, unavailable=None)
+    for result in _raw_focal_results(data, focal_tweet_id):
+        typename = str(result.get("__typename") or "")
+        if typename in FOCAL_UNAVAILABLE_TYPENAMES:
+            reason, detail = classify_unavailability(typename, result)
+            return FocalDetailAnalysis(
+                tweets=tweets,
+                focal=None,
+                unavailable=FocalUnavailability(
+                    typename=typename,
+                    reason=reason,
+                    detail=detail,
+                    raw_result=result,
+                ),
+            )
+    return FocalDetailAnalysis(tweets=tweets, focal=None, unavailable=None)

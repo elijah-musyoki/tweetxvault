@@ -13,19 +13,23 @@ from rich.console import Console
 from tweetxvault.auth import ResolvedAuthBundle, resolve_auth_bundle
 from tweetxvault.client.base import AdaptiveRequestPacer, build_async_client
 from tweetxvault.client.timelines import (
+    analyze_tweet_detail_response,
     build_tweet_detail_url,
     fetch_page,
-    parse_tweet_detail_response,
-    parse_tweet_detail_tweets,
 )
 from tweetxvault.config import AppConfig, XDGPaths
-from tweetxvault.exceptions import ConfigError
+from tweetxvault.exceptions import (
+    ConfigError,
+    FocalTweetAbsentError,
+    RepeatedFocalAbsenceError,
+    TweetUnavailableError,
+)
 from tweetxvault.extractor import extract_status_id_from_url
 from tweetxvault.jobs import locked_archive_job, resolve_job_context
 from tweetxvault.query_ids import QueryIdStore, refresh_query_ids
 from tweetxvault.storage import ArchiveStore
-from tweetxvault.storage.backend import _PageBuffer
-from tweetxvault.utils import resolve_query_ids
+from tweetxvault.storage.backend import LIVE_SOURCE, _PageBuffer
+from tweetxvault.utils import resolve_query_ids, utc_now
 
 _SCAN_PROGRESS_EVERY = 100
 
@@ -40,6 +44,11 @@ class ThreadExpandResult:
 
 THREAD_WRITE_BATCH = 50
 OPTIMIZE_EVERY = 1000
+TOMBSTONE_OPERATION = "ThreadExpandFailure"
+# Abort the expansion pass if this many responses in a row contain no focal
+# entry at all: that pattern means X changed the response shape or something else
+# is wrong, not that tweets are gone, so nothing should be marked dead.
+MAX_CONSECUTIVE_ABSENT = 25
 
 
 class _ThreadWrites:
@@ -76,6 +85,24 @@ class _ThreadWrites:
             # (BackgroundEventLoop.run), so cycle GC has to run or queries pile up
             # in memory between automatic collections. See lancedb#5581 / #2512.
             gc.collect()
+
+
+@dataclass(slots=True)
+class _AbsenceTracker:
+    """Counts consecutive ambiguous (no focal entry) responses."""
+
+    consecutive: int = 0
+
+    def observe_definitive(self) -> None:
+        self.consecutive = 0
+
+    def observe_absent(self) -> None:
+        self.consecutive += 1
+        if self.consecutive >= MAX_CONSECUTIVE_ABSENT:
+            raise RepeatedFocalAbsenceError(
+                f"{self.consecutive} TweetDetail responses in a row had no focal tweet; "
+                "aborting the expansion pass before anything is misclassified"
+            )
 
 
 def normalize_thread_target(value: str) -> str:
@@ -152,11 +179,19 @@ async def _fetch_detail(
     if pacer is not None:
         pacer.observe(response)
     payload = response.json()
-    tweets = parse_tweet_detail_tweets(payload)
-    focal = parse_tweet_detail_response(payload, tweet_id)
-    if focal is None:
-        raise ValueError(f"TweetDetail did not include focal tweet {tweet_id}.")
-    return payload, tweets
+    analysis = analyze_tweet_detail_response(payload, tweet_id)
+    unavailable = analysis.unavailable
+    if unavailable is not None:
+        raise TweetUnavailableError(
+            f"focal tweet {tweet_id} is unavailable ({unavailable.reason})",
+            tweet_id=tweet_id,
+            reason=unavailable.reason,
+            detail=unavailable.detail,
+            raw_result=unavailable.raw_result,
+        )
+    if analysis.focal is None:
+        raise FocalTweetAbsentError(f"TweetDetail did not include focal tweet {tweet_id}.")
+    return payload, analysis.tweets
 
 
 async def _expand_target(
@@ -204,8 +239,10 @@ async def _try_expand_target(
     result: ThreadExpandResult,
     console: Console,
     writes: _ThreadWrites,
+    absence: _AbsenceTracker,
     pacer: AdaptiveRequestPacer | None = None,
 ) -> None:
+    tracker = absence
     result.processed += 1
     attempted_targets.add(tweet_id)
     try:
@@ -220,11 +257,46 @@ async def _try_expand_target(
             writes=writes,
             pacer=pacer,
         )
+    except TweetUnavailableError as exc:
+        # X explicitly said the focal tweet is gone. Record a tombstone so
+        # future passes skip it instead of paying for the same request forever.
+        tracker.observe_definitive()
+        store.append_raw_capture(
+            TOMBSTONE_OPERATION,
+            tweet_id,
+            None,
+            0,
+            {
+                "tweet_id": tweet_id,
+                "reason": exc.reason,
+                "detail": exc.detail,
+                "result": exc.raw_result,
+                "observed_at": utc_now(),
+            },
+            source=LIVE_SOURCE,
+            capture_key=f"thread-failure:{tweet_id}",
+            cursor=writes.buffer,
+        )
+        writes.add()
+        result.failed += 1
+        _log_thread_status(
+            console,
+            tweet_id,
+            f"unavailable ({exc.reason}); marked and will be skipped",
+        )
+        return
+    except FocalTweetAbsentError as exc:
+        result.failed += 1
+        _log_thread_status(console, tweet_id, f"failed ({exc})")
+        tracker.observe_absent()  # may raise to abort the pass
+        return
     except Exception as exc:
+        tracker.observe_definitive()
         result.failed += 1
         _log_thread_status(console, tweet_id, f"failed ({exc})")
         return
 
+    tracker.observe_definitive()
     expanded_targets.add(tweet_id)
     known_tweet_ids.update(discovered_ids)
     result.expanded += 1
@@ -275,10 +347,18 @@ async def expand_threads(
                 console,
                 f"loaded {len(expanded_targets)} previously expanded thread targets",
             )
+            unavailable_targets = set(store.list_raw_capture_target_ids(TOMBSTONE_OPERATION))
+            if unavailable_targets:
+                _log_threads(
+                    console,
+                    f"loaded {len(unavailable_targets)} known-unavailable thread targets; "
+                    "skipping them (pass explicit targets with --refresh to retry)",
+                )
             attempted_targets: set[str] = set()
             known_tweet_ids: set[str] = set()
             pacer = AdaptiveRequestPacer(config.sync.detail_delay)
             writes = _ThreadWrites(store, job.mark_dirty)
+            absence = _AbsenceTracker()
 
             if targets:
                 requested, duplicate_count = _dedupe_targets(
@@ -292,7 +372,9 @@ async def expand_threads(
                     f"explicit target pass over {len(target_ids)} targets{refresh_suffix}",
                 )
                 for scanned, tweet_id in enumerate(target_ids, start=1):
-                    if not refresh and tweet_id in expanded_targets:
+                    if not refresh and (
+                        tweet_id in expanded_targets or tweet_id in unavailable_targets
+                    ):
                         result.skipped += 1
                         _log_scan_progress(
                             console,
@@ -317,6 +399,7 @@ async def expand_threads(
                         console=console,
                         writes=writes,
                         pacer=pacer,
+                        absence=absence,
                     )
                     _log_scan_progress(
                         console,
@@ -337,7 +420,7 @@ async def expand_threads(
                 for scanned, tweet_id in enumerate(membership_ids, start=1):
                     if limit is not None and result.processed >= limit:
                         break
-                    if tweet_id in expanded_targets:
+                    if tweet_id in expanded_targets or tweet_id in unavailable_targets:
                         result.skipped += 1
                         _log_scan_progress(
                             console,
@@ -362,6 +445,7 @@ async def expand_threads(
                         console=console,
                         writes=writes,
                         pacer=pacer,
+                        absence=absence,
                     )
                     _log_scan_progress(
                         console,
@@ -408,6 +492,7 @@ async def expand_threads(
                             target_id == source_tweet_id
                             or target_id in attempted_targets
                             or target_id in expanded_targets
+                            or target_id in unavailable_targets
                             or target_id in known_tweet_ids
                         ):
                             result.skipped += 1
@@ -434,6 +519,7 @@ async def expand_threads(
                             console=console,
                             writes=writes,
                             pacer=pacer,
+                            absence=absence,
                         )
                         _log_scan_progress(
                             console,
@@ -442,6 +528,8 @@ async def expand_threads(
                             total=len(url_ref_rows),
                             result=result,
                         )
+        except RepeatedFocalAbsenceError as exc:
+            _log_threads(console, f"aborting thread expansion: {exc}")
         finally:
             await client.aclose()
             writes.flush()

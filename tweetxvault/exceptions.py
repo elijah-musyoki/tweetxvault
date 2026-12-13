@@ -49,3 +49,30 @@ class ProcessLockError(TweetXVaultError):
 
 class ArchiveOwnerMismatchError(TweetXVaultError):
     """Raised when a local archive owner differs from the resolved X account."""
+
+
+class TweetUnavailableError(TweetXVaultError):
+    """Raised when X explicitly reports the focal tweet as unavailable."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tweet_id: str,
+        reason: str,
+        detail: str,
+        raw_result: dict,
+    ) -> None:
+        super().__init__(message)
+        self.tweet_id = tweet_id
+        self.reason = reason
+        self.detail = detail
+        self.raw_result = raw_result
+
+
+class FocalTweetAbsentError(TweetXVaultError):
+    """Raised when a TweetDetail response contains no identifiable focal tweet."""
+
+
+class RepeatedFocalAbsenceError(TweetXVaultError):
+    """Raised when too many responses in a row lack a focal tweet entry."""
